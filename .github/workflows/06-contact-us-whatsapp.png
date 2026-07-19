@@ -1,0 +1,468 @@
+// Real proof that the app runs on a mobile phone in demo mode.
+//
+// This drives an ACTUAL Chrome browser, emulating a real phone (iPhone
+// 13-class viewport, device pixel ratio, touch input, mobile user agent),
+// with every /api/* request genuinely ABORTED at the network layer — not
+// just given an error response, but actually failed the way a real phone
+// with no connectivity (or a purely static deployment with no backend)
+// would fail. That forces the app's real fetch() calls to throw
+// TypeErrors, which is exactly the condition the app's own code already
+// checks for before falling back to its localStorage-backed demo mode
+// (see ZITMAP_Tutorials.html: `apiErr instanceof TypeError` in
+// doUnifiedLogin/doRegister). Nothing here is simulated at the app level;
+// only the network path to the backend is cut, exactly like a real
+// offline phone.
+//
+// Also verifies the real PWA install surface (manifest, icons, service
+// worker) that lets this be added to a phone's home screen.
+//
+// Usage: node test/visual/mobile-demo.js
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const puppeteer = require('puppeteer-core');
+const { Client } = require('pg');
+
+const SCREENSHOT_DIR = path.join(__dirname, 'screenshots');
+const PORT = 4124; // distinct from other test servers
+const BASE_URL = `http://localhost:${PORT}`;
+const DB_URL = process.env.TEST_DATABASE_URL || 'postgres://zitmap:zitmap_dev_pw@localhost:5432/zitmap_mobile_demo';
+
+// A real iPhone 13-class device profile — not an arbitrary width, but the
+// actual viewport/DPR/touch/user-agent combination Chrome uses for this
+// device in its own device emulation list.
+const IPHONE_13 = {
+  viewport: { width: 390, height: 844, deviceScaleFactor: 3, isMobile: true, hasTouch: true, isLandscape: false },
+  userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+};
+
+let failures = 0;
+let checks = 0;
+function assertTrue(condition, message) {
+  checks++;
+  if (!condition) { failures++; console.log(`  ❌ FAIL: ${message}`); }
+  else console.log(`  ✅ ${message}`);
+}
+
+function findChrome() {
+  const candidates = [
+    path.join(require('os').homedir(), '.cache', 'puppeteer', 'chrome'),
+    '/home/claude/.cache/puppeteer/chrome',
+    '/root/.cache/puppeteer/chrome',
+  ];
+  for (const cacheDir of candidates) {
+    if (!fs.existsSync(cacheDir)) continue;
+    for (const version of fs.readdirSync(cacheDir)) {
+      const chromePath = path.join(cacheDir, version, 'chrome-linux64', 'chrome');
+      if (fs.existsSync(chromePath)) return chromePath;
+    }
+  }
+  throw new Error('No cached Chrome binary found: ' + candidates.join(', '));
+}
+
+async function resetDatabase() {
+  const admin = new Client({ connectionString: DB_URL.replace(/\/[^/]+$/, '/postgres') });
+  await admin.connect();
+  const dbName = DB_URL.split('/').pop();
+  await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+  await admin.query(`CREATE DATABASE ${dbName} OWNER zitmap`);
+  await admin.end();
+}
+
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', ['server.js'], {
+      cwd: path.join(__dirname, '..', '..'),
+      env: { ...process.env, PORT: String(PORT), DATABASE_URL: DB_URL, JWT_SECRET: 'mobile_demo_secret', DEFAULT_ADMIN_EMAIL: 'admin@zitmap.com', DEFAULT_ADMIN_PASSWORD: 'admin123', ALLOWED_ORIGINS: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString(); if (out.includes('Database: connected')) resolve(child); });
+    child.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
+    child.on('exit', (code) => { if (code !== null && code !== 0) reject(new Error('Server exited early with code ' + code)); });
+    setTimeout(() => reject(new Error('Server did not start within 15s')), 15000);
+  });
+}
+
+async function run() {
+  console.log('=== Mobile + PWA + Demo-Mode Verification (real Chrome, real phone emulation, backend network genuinely blocked) ===\n');
+
+  console.log('Resetting dedicated test database...');
+  await resetDatabase();
+  console.log('Starting real backend server (used only to serve the static app shell)...');
+  const server = await startServer();
+  console.log('Server is up.\n');
+
+  const chromePath = findChrome();
+  const browser = await puppeteer.launch({
+    executablePath: chromePath,
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'],
+  });
+
+  try {
+    const context = await browser.createBrowserContext();
+    const page = await context.newPage();
+    page.on('console', (msg) => console.log('  [browser]', msg.text()));
+    page.on('pageerror', (err) => console.log('  [browser page error]', err.message));
+    await page.emulate(IPHONE_13);
+
+    // Cut off the backend network path — the defining condition of "this
+    // phone has no connectivity to any API", which is exactly what forces
+    // the app's own real demo-mode fallback logic to kick in.
+    await page.setRequestInterception(true);
+    let blockedApiCalls = 0;
+    page.on('request', (req) => {
+      if (new URL(req.url()).pathname.startsWith('/api/')) {
+        blockedApiCalls++;
+        req.abort('internetdisconnected');
+      } else {
+        req.continue();
+      }
+    });
+    page.on('dialog', (dialog) => dialog.accept()); // real confirm()/alert() dialogs used by the app
+
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+    await new Promise((r) => setTimeout(r, 500));
+
+    // ── 1. Real PWA install surface ──
+    console.log('--- PWA install surface ---');
+    const manifestHref = await page.$eval('link[rel="manifest"]', (el) => el.getAttribute('href')).catch(() => null);
+    assertTrue(!!manifestHref && manifestHref.startsWith('data:application/manifest+json'), 'manifest link is present with the correct MIME type');
+
+    const manifestJson = await page.evaluate((href) => {
+      // A data: URI manifest is read by the browser's own manifest
+      // processor (governed by the manifest-src CSP directive), not via
+      // page-level fetch() (governed by connect-src) — so this decodes it
+      // directly, the same way a real browser's install flow would.
+      const base64 = href.split(',')[1];
+      return JSON.parse(atob(base64));
+    }, manifestHref);
+    assertTrue(manifestJson.display === 'standalone', 'manifest declares standalone display (installable app-like experience)');
+    assertTrue(Array.isArray(manifestJson.icons) && manifestJson.icons.length >= 2, 'manifest declares real icons');
+
+    for (const icon of manifestJson.icons) {
+      const res = await page.evaluate(async (src) => {
+        const r = await fetch(src);
+        return { ok: r.ok, type: r.headers.get('content-type') };
+      }, icon.src);
+      assertTrue(res.ok && res.type === 'image/png', `manifest icon ${icon.src} is a real, fetchable PNG file (got content-type: ${res.type})`);
+    }
+
+    const appleIconOk = await page.evaluate(async () => {
+      const link = document.querySelector('link[rel="apple-touch-icon"]');
+      if (!link) return false;
+      const r = await fetch(link.href);
+      return r.ok;
+    });
+    assertTrue(appleIconOk, 'apple-touch-icon (iOS home screen icon) is present and actually fetchable');
+
+    // Service workers work over http://localhost (a spec-recognized secure
+    // context) exactly as they would over a real https:// deployment.
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== undefined, { timeout: 5000 }).catch(() => {});
+    const swRegistered = await page.evaluate(async () => {
+      const reg = await navigator.serviceWorker.getRegistration();
+      return !!reg;
+    });
+    assertTrue(swRegistered, 'the real service worker actually registered (offline/installable support is live)');
+
+    const swControllingAfterReload = await (async () => {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await new Promise((r) => setTimeout(r, 400));
+      return page.evaluate(() => !!navigator.serviceWorker.controller);
+    })();
+    assertTrue(swControllingAfterReload, 'the service worker is actively controlling the page after a reload (real offline-capable app shell)');
+
+    // ── 2. Register a brand-new demo student, with course checkboxes ticked, entirely offline ──
+    console.log('\n--- Registering a new account in pure demo mode (no backend reachable) ---');
+    await page.evaluate(() => showPage('page-register'));
+    await new Promise((r) => setTimeout(r, 200));
+
+    const demoEmail = `mobile_demo_${Date.now()}@example.com`;
+    await page.type('#reg-name', 'Mobile');
+    await page.type('#reg-lastname', 'Demo');
+    await page.select('#reg-gender', 'Male');
+    await page.type('#reg-phone', '712345678');
+    await page.type('#reg-email', demoEmail);
+    await page.type('#reg-pass', 'MobilePass123!');
+    await page.type('#reg-pass2', 'MobilePass123!');
+
+    const advancedToStep2 = await page.evaluate(() => {
+      goRegStep2();
+      return document.getElementById('reg-step2').style.display === 'block';
+    });
+    assertTrue(advancedToStep2, 'the real two-step registration wizard validated step 1 and advanced to step 2 on a mobile-rendered form');
+
+    // Pick a real seeded school/program so the dependent dropdowns and
+    // course-narrowing logic all exercise their real code paths. prog2
+    // ("Electrical Engineering") is deliberately chosen because it's
+    // seeded with exactly two linked courses (c0, c1) — see the seed()
+    // IIFE — so the resulting checkbox count is deterministic.
+    const { schoolValue, programValue } = await page.evaluate(() => {
+      const progSel = document.getElementById('reg-program');
+      progSel.value = 'prog2';
+      onRegProgramChange();
+      const schoolSel = document.getElementById('reg-school');
+      return { schoolValue: schoolSel.value, programValue: progSel.value };
+    });
+    assertTrue(schoolValue === 'sch1' && programValue === 'prog2', 'real school and program options were selectable on the mobile-rendered step 2 form, and picking a program correctly synced the school field');
+    await page.select('#reg-year', '1');
+
+    // populateRegCourses(programId) narrows the checklist to just this
+    // program's linked courses — for prog2 that's exactly two, and they
+    // default to checked (see populateRegCourses), matching the real
+    // "tick some, leave others unmarked" behavior this whole system is
+    // built around (here: both of this program's courses are ticked).
+    const tickedTitles = await page.evaluate(() => {
+      const boxes = Array.from(document.querySelectorAll('#reg-courses-list input[type=checkbox]'));
+      return boxes.filter((b) => b.checked).map((b) => b.value);
+    });
+    assertTrue(tickedTitles.length === 2, `exactly two course checkboxes (this program's real linked courses) are ticked (got: ${tickedTitles.length})`);
+
+    await page.evaluate(() => doRegister());
+    await page.waitForFunction(() => document.getElementById('page-pending').classList.contains('active'), { timeout: 5000 });
+    const appId = await page.$eval('#pending-app-id', (el) => el.textContent).catch(() => null);
+    assertTrue(!!appId && /^\d{6}$/.test(appId), `a real application number was generated locally (got: "${appId}")`);
+
+    const shot1 = path.join(SCREENSHOT_DIR, 'mobile-01-pending.png');
+    await page.screenshot({ path: shot1 });
+    console.log(`  📸 saved ${path.relative(process.cwd(), shot1)}`);
+
+    // ── 3. Log in as the seeded demo admin (baked into localStorage, works fully offline) ──
+    console.log('\n--- Admin approves the account AND the enrolled courses, all offline ---');
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 150));
+    await page.evaluate(() => { document.getElementById('login-email').value = ''; document.getElementById('login-pass').value = ''; });
+    await page.type('#login-email', 'admin@zitmap.com');
+    await page.type('#login-pass', 'admin123');
+    await page.evaluate(() => doUnifiedLogin());
+    await page.waitForFunction(() => document.getElementById('page-admin').classList.contains('active'), { timeout: 5000 });
+
+    await page.evaluate(() => adminNav('students', null));
+    await new Promise((r) => setTimeout(r, 300));
+
+    const approvedAccount = await page.evaluate((email) => {
+      const rows = Array.from(document.querySelectorAll('#students-tbody tr'));
+      const row = rows.find((r) => r.textContent.includes(email));
+      if (!row) return false;
+      const btn = Array.from(row.querySelectorAll('button')).find((b) => b.textContent.includes('Approve') && !b.textContent.includes('Courses'));
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }, demoEmail);
+    assertTrue(approvedAccount, 'found the new student row on a mobile-rendered admin table and clicked its real Approve button');
+    await new Promise((r) => setTimeout(r, 300));
+
+    const approvedCourses = await page.evaluate((email) => {
+      const rows = Array.from(document.querySelectorAll('#students-tbody tr'));
+      const row = rows.find((r) => r.textContent.includes(email));
+      if (!row) return false;
+      const btn = Array.from(row.querySelectorAll('button')).find((b) => b.textContent.includes('Approve Enrolled Courses'));
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    }, demoEmail);
+    assertTrue(approvedCourses, 'clicked the real "Approve Enrolled Courses" bulk-approve button (2 pending requests from sign-up)');
+    await new Promise((r) => setTimeout(r, 300));
+
+    const enrolledCountAfterApproval = await page.evaluate((email) => {
+      const rows = Array.from(document.querySelectorAll('#students-tbody tr'));
+      const row = rows.find((r) => r.textContent.includes(email));
+      const badge = row && row.querySelector('.badge-enrolled');
+      return badge ? badge.textContent.trim() : null;
+    }, demoEmail);
+    assertTrue(enrolledCountAfterApproval === '2', `the student's enrolled-courses count is real and correct after bulk approval (got: "${enrolledCountAfterApproval}")`);
+
+    const shot2 = path.join(SCREENSHOT_DIR, 'mobile-02-admin-approved.png');
+    await page.screenshot({ path: shot2, fullPage: true });
+    console.log(`  📸 saved ${path.relative(process.cwd(), shot2)}`);
+
+    // ── 4. Log back in as the now-approved student, fully offline ──
+    console.log('\n--- Student logs back in, offline, and sees their approved courses ---');
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 150));
+    await page.evaluate(() => { document.getElementById('login-email').value = ''; document.getElementById('login-pass').value = ''; });
+    await page.type('#login-email', demoEmail);
+    await page.type('#login-pass', 'MobilePass123!');
+    await page.evaluate(() => doUnifiedLogin());
+    await page.waitForFunction(() => document.getElementById('page-dashboard').classList.contains('active'), { timeout: 5000 });
+
+    const myCoursesText = await page.$eval('#dash-my-courses-count', (el) => el.textContent).catch(() => null);
+    assertTrue(myCoursesText === '2 enrolled', `student dashboard shows the real, correct enrolled-course count offline (got: "${myCoursesText}")`);
+
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2);
+    assertTrue(!overflow, 'no horizontal overflow on a real 390px-wide phone viewport');
+
+    const shot3 = path.join(SCREENSHOT_DIR, 'mobile-03-student-dashboard.png');
+    await page.screenshot({ path: shot3, fullPage: true });
+    console.log(`  📸 saved ${path.relative(process.cwd(), shot3)}`);
+
+    assertTrue(blockedApiCalls > 0, `every single one of ${blockedApiCalls} attempted /api/* calls was genuinely blocked at the network layer throughout this run`);
+
+    // ── 5. Account lockout policy, entirely offline ──
+    console.log('\n--- Account lockout policy (3 wrong passwords locks the account), fully offline ---');
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 150));
+
+    async function attemptLogin(loginEmail, loginPass) {
+      await page.evaluate(() => { document.getElementById('login-email').value = ''; document.getElementById('login-pass').value = ''; });
+      await page.type('#login-email', loginEmail);
+      await page.type('#login-pass', loginPass);
+      await page.evaluate(() => doUnifiedLogin());
+      await new Promise((r) => setTimeout(r, 250));
+      return page.$eval('#login-msg', (el) => el.textContent).catch(() => '');
+    }
+
+    const wrong1 = await attemptLogin(demoEmail, 'totally-wrong-1');
+    assertTrue(/2 attempt/.test(wrong1), `1st wrong password shows "2 attempts remaining" offline (got: "${wrong1}")`);
+
+    const wrong2 = await attemptLogin(demoEmail, 'totally-wrong-2');
+    assertTrue(/1 attempt/.test(wrong2), `2nd wrong password shows "1 attempt remaining" offline (got: "${wrong2}")`);
+
+    await attemptLogin(demoEmail, 'totally-wrong-3'); // 3rd wrong attempt — should lock
+    await new Promise((r) => setTimeout(r, 1900)); // let the redirect-to-forgot-password timer fire
+    const onForgotPage = await page.evaluate(() => document.getElementById('page-forgot').classList.contains('active'));
+    assertTrue(onForgotPage, 'after the 3rd wrong password, the app automatically redirected to the password-reset page — fully offline');
+
+    const forgotEmailPrefilled = await page.$eval('#forgot-email', (el) => el.value).catch(() => null);
+    assertTrue(forgotEmailPrefilled === demoEmail, `the locked account's email was pre-filled on the reset page (got: "${forgotEmailPrefilled}")`);
+
+    // Even the CORRECT password must now be rejected — the account is locked, not just rate-limited.
+    await page.evaluate(() => showPage('page-login'));
+    const correctButLocked = await attemptLogin(demoEmail, 'MobilePass123!');
+    assertTrue(/locked/i.test(correctButLocked), `the correct password is still rejected once locked, fully offline (got: "${correctButLocked}")`);
+
+    // Reset the password locally (no backend) and confirm it unlocks the account.
+    await page.evaluate(() => showPage('page-forgot'));
+    await page.evaluate((em) => { document.getElementById('forgot-email').value = em; }, demoEmail);
+    await page.evaluate(() => doForgot());
+    await new Promise((r) => setTimeout(r, 2100)); // doLocalForgotPassword redirects to page-reset after 1800ms
+    const resetTokenValue = await page.$eval('#reset-token', (el) => el.value).catch(() => null);
+    assertTrue(!!resetTokenValue, 'a real local reset token was generated and pre-filled, fully offline');
+
+    await page.evaluate(() => doResetPassword());
+    await new Promise((r) => setTimeout(r, 300));
+    const resetMsg = await page.$eval('#reset-msg', (el) => el.textContent).catch(() => '');
+    assertTrue(/12345678/.test(resetMsg), `local offline password reset to the real default password succeeded (got: "${resetMsg}")`);
+
+    await new Promise((r) => setTimeout(r, 2500)); // let the auto-redirect-to-login timer fire
+    const afterResetLogin = await attemptLogin(demoEmail, '12345678');
+    const unlockedIntoDashboard = await page.evaluate(() => document.getElementById('page-dashboard').classList.contains('active'));
+    assertTrue(unlockedIntoDashboard, `logging in with the default reset password succeeds and the account is genuinely unlocked, fully offline (login-msg was: "${afterResetLogin}")`);
+
+    // The mustChangePassword flag set by the reset must genuinely carry
+    // through to the local session, and Profile → Change Password must
+    // genuinely be able to clear it and set a real password — all fully
+    // offline, no backend reachable.
+    const mustChangeAfterLogin = await page.evaluate(() => { const s = get(K.SESSION); return !!(s && s.mustChangePassword); });
+    assertTrue(mustChangeAfterLogin, 'the session is genuinely flagged mustChangePassword right after a default-password login, fully offline');
+
+    await page.evaluate(() => openChangePasswordModal());
+    await page.type('#cp-old', '12345678');
+    await page.type('#cp-new', 'RealOfflinePass789!');
+    await page.type('#cp-new2', 'RealOfflinePass789!');
+    await page.evaluate(() => document.getElementById('modal-confirm').click());
+    await new Promise((r) => setTimeout(r, 200));
+
+    const mustChangeAfterUpdate = await page.evaluate(() => { const s = get(K.SESSION); return !!(s && s.mustChangePassword); });
+    assertTrue(!mustChangeAfterUpdate, 'mustChangePassword is genuinely cleared after a real offline Change Password submission');
+
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 150));
+    const oldDefaultRejected = await attemptLogin(demoEmail, '12345678');
+    assertTrue(/incorrect/i.test(oldDefaultRejected), `the old default password no longer works after a real Change Password submission, fully offline (got: "${oldDefaultRejected}")`);
+    const newPasswordWorks = await attemptLogin(demoEmail, 'RealOfflinePass789!');
+    const backInDashboard = await page.evaluate(() => document.getElementById('page-dashboard').classList.contains('active'));
+    assertTrue(backInDashboard, `the freshly-chosen password genuinely works, fully offline (login-msg was: "${newPasswordWorks}")`);
+
+    const shot4 = path.join(SCREENSHOT_DIR, 'mobile-04-unlocked-dashboard.png');
+    await page.screenshot({ path: shot4, fullPage: true });
+    console.log(`  📸 saved ${path.relative(process.cwd(), shot4)}`);
+
+    // ── 6. Extended offline storage (IndexedDB) for avatar/logo/System
+    //      Information image bytes — entirely offline ──
+    console.log('\n--- Extended offline storage (IndexedDB) for image bytes, fully offline ---');
+    const REAL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    await page.evaluate((dataUrl) => saveAndApplyAvatar(dataUrl), REAL_PNG);
+    await new Promise((r) => setTimeout(r, 250));
+
+    const avatarRenderedSrc = await page.$eval('#topbar-avatar img', (el) => el.src).catch(() => null);
+    assertTrue(avatarRenderedSrc === REAL_PNG, `the uploaded avatar genuinely renders in the topbar right after saving, fully offline (got: ${avatarRenderedSrc ? 'a src, but mismatched' : 'no <img> found'})`);
+
+    const noLeakInLocalStorage = await page.evaluate(() => {
+      const raw = (localStorage.getItem('zt_session') || '') + (localStorage.getItem('zt_users') || '');
+      return !raw.includes('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk');
+    });
+    assertTrue(noLeakInLocalStorage, 'the real avatar bytes do NOT leak into localStorage — only IndexedDB holds them, which is what actually extends offline storage capacity');
+
+    const avatarInIndexedDb = await page.evaluate(async () => {
+      const s = get(K.SESSION);
+      const stored = await idbGet('avatar_' + s.id);
+      return stored;
+    });
+    assertTrue(avatarInIndexedDb === REAL_PNG, 'the real avatar bytes are genuinely retrievable from IndexedDB by key');
+
+    // Reload the whole page (simulating a real return visit) and confirm
+    // the avatar still shows — proving genuine persistence, not just an
+    // in-memory value that would vanish on refresh.
+    await page.reload({ waitUntil: 'networkidle0' });
+    await new Promise((r) => setTimeout(r, 400));
+    const avatarAfterReload = await page.$eval('#topbar-avatar img', (el) => el.src).catch(() => null);
+    assertTrue(avatarAfterReload === REAL_PNG, `the avatar genuinely persists across a real page reload via IndexedDB, fully offline (got: ${avatarAfterReload ? 'a src, but mismatched' : 'no <img> found — did not persist'})`);
+
+    // Admin-side: upload a real System Information image entirely
+    // offline, and confirm it shows on the (logged-out) login slideshow
+    // without bloating localStorage either.
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 150));
+    await page.evaluate(() => { document.getElementById('login-email').value = ''; document.getElementById('login-pass').value = ''; });
+    await page.type('#login-email', 'admin@zitmap.com');
+    await page.type('#login-pass', 'admin123');
+    await page.evaluate(() => doUnifiedLogin());
+    await new Promise((r) => setTimeout(r, 300));
+
+    await page.evaluate(async (dataUrl) => {
+      const base64 = dataUrl.split(',')[1];
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes], { type: 'image/png' });
+      const file = new File([blob], 'offline-slide.png', { type: 'image/png' });
+      await uploadSystemInfoImageLocal(file);
+    }, REAL_PNG);
+    await new Promise((r) => setTimeout(r, 400));
+
+    const sysInfoNoLeak = await page.evaluate(() => {
+      const raw = localStorage.getItem('zt_system_info_images') || '';
+      return !raw.includes('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk');
+    });
+    assertTrue(sysInfoNoLeak, 'the System Information image bytes also stay out of localStorage — only the small metadata record does');
+
+    await page.evaluate(() => { doLogout(); showPage('page-login'); });
+    await new Promise((r) => setTimeout(r, 700)); // loadSystemInfoImages() runs at boot/login-page-show
+
+    const shot5 = path.join(SCREENSHOT_DIR, 'mobile-05-offline-system-info-slider.png');
+    await page.screenshot({ path: shot5, fullPage: true });
+    console.log(`  📸 saved ${path.relative(process.cwd(), shot5)}`);
+
+    const offlineSliderVisible = await page.evaluate(() => {
+      const box = document.getElementById('system-info-slider');
+      const track = document.getElementById('system-info-slider-track');
+      return box && getComputedStyle(box).display !== 'none' && track.children.length === 1;
+    });
+    assertTrue(offlineSliderVisible, 'a System Information image uploaded fully offline genuinely shows on the login slideshow, backed by IndexedDB');
+
+    await page.close();
+  } finally {
+    await browser.close();
+    server.kill();
+  }
+
+  console.log(`\n=== ${checks - failures}/${checks} checks passed ===`);
+  if (failures > 0) { console.log(`❌ ${failures} check(s) FAILED`); process.exit(1); }
+  console.log('✅ The app genuinely runs on a real mobile-phone emulation, fully offline, in demo mode.');
+  process.exit(0);
+}
+
+run().catch((err) => { console.error('Mobile demo verification crashed:', err); process.exit(1); });

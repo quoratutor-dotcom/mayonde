@@ -1,0 +1,12 @@
+backend/node_modules
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/test
+backend/.env
+backend/.env.*
+!backend/.env.example
+**/.git
+**/.gitignore
+**/*.log
+**/npm-debug.log*
+.DS_Store

@@ -1,0 +1,316 @@
+// Real test of the Pesapal payment integration.
+//
+// A real local HTTP server (mock-pesapal-server.js) implements Pesapal's
+// documented API 3.0 contract exactly, and the app's actual client
+// (backend/payments/pesapal.js) is pointed at it via
+// PESAPAL_BASE_URL_OVERRIDE — the same "real local server standing in for
+// a real remote one" pattern already used for the SMTP tests. Every HTTP
+// request the app makes is a genuine, well-formed request; every response
+// it parses is a genuine, well-formed Pesapal-shaped response.
+const { test, before, beforeEach, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { app, request, resetDb, loginAsAdmin, createAndLoginStudent, db } = require('./helpers');
+const { createMockPesapalServer } = require('./mock-pesapal-server');
+
+let mockServer;
+const MOCK_PORT = 2610;
+
+before(async () => {
+  await resetDb();
+  mockServer = createMockPesapalServer();
+  await mockServer.listen(MOCK_PORT);
+  process.env.PESAPAL_BASE_URL_OVERRIDE = `http://127.0.0.1:${MOCK_PORT}`;
+  process.env.PESAPAL_CONSUMER_KEY = 'test_consumer_key';
+  process.env.PESAPAL_CONSUMER_SECRET = 'test_consumer_secret';
+  process.env.FRONTEND_URL = 'https://zitmap-demo.example.com';
+});
+
+after(async () => {
+  await mockServer.close();
+  delete process.env.PESAPAL_BASE_URL_OVERRIDE;
+  delete process.env.PESAPAL_CONSUMER_KEY;
+  delete process.env.PESAPAL_CONSUMER_SECRET;
+});
+
+beforeEach(async () => {
+  await resetDb();
+  mockServer.clearRequestLog();
+});
+
+async function setTerm2Price(adminToken, price, currency = 'ZMW') {
+  const res = await request(app).put('/api/settings').set('Authorization', `Bearer ${adminToken}`)
+    .send({ term2Price: price, paymentCurrency: currency });
+  assert.equal(res.status, 200);
+}
+
+test('config-status honestly reports whether Pesapal is configured', async () => {
+  const adminToken = await loginAsAdmin();
+  const res = await request(app).get('/api/payments/pesapal/config-status').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.configured, true);
+  assert.equal(res.body.environment, 'sandbox');
+});
+
+test('a student cannot initiate a payment for a term with no price configured', async () => {
+  const adminToken = await loginAsAdmin();
+  const student = await createAndLoginStudent(adminToken);
+  const res = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  assert.equal(res.status, 409);
+  assert.match(res.body.error, /not available yet/i);
+});
+
+test('a student cannot initiate a payment for term1 (free/included)', async () => {
+  const adminToken = await loginAsAdmin();
+  const student = await createAndLoginStudent(adminToken);
+  const res = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term1' });
+  assert.equal(res.status, 400);
+});
+
+test('an admin cannot initiate a student payment (student-only action)', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const res = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${adminToken}`).send({ term: 'term2' });
+  assert.equal(res.status, 403);
+});
+
+test('the phone number the student CONFIRMS on the payment screen is what actually reaches the mobile money push, overriding their stored profile number', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken, { phone: '0955000000' });
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`)
+    .send({ term: 'term2', phone: '0977111222' });
+  assert.equal(initiate.status, 201);
+
+  const submitLog = mockServer.getRequestLog().find((r) => r.path === '/api/Transactions/SubmitOrderRequest');
+  assert.equal(submitLog.body.billing_address.phone_number, '0977111222', 'the confirmed phone number must be used, not the stale profile one');
+});
+
+test('REAL FULL FLOW: initiate -> real order created via mock Pesapal -> IPN confirms -> term unlocked', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 750, 'ZMW');
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  assert.equal(initiate.status, 201);
+  assert.match(initiate.body.redirectUrl, /^http:\/\/mock-pesapal-checkout\.test\/pay\//);
+  assert.ok(initiate.body.merchantReference);
+
+  // Confirm the real request the app sent to "Pesapal" was well-formed
+  // per the documented contract.
+  const submitLog = mockServer.getRequestLog().find((r) => r.path === '/api/Transactions/SubmitOrderRequest');
+  assert.ok(submitLog, 'a real SubmitOrderRequest call must have been made');
+  assert.equal(submitLog.body.currency, 'ZMW');
+  assert.equal(submitLog.body.amount, 750);
+  assert.equal(submitLog.body.id, initiate.body.merchantReference);
+  assert.ok(submitLog.headers.authorization.startsWith('Bearer '), 'must use real bearer token auth');
+
+  // Confirm student is NOT yet unlocked — payment hasn't been confirmed yet.
+  const beforeIpn = await request(app).get('/api/students').set('Authorization', `Bearer ${adminToken}`);
+  const studentBefore = beforeIpn.body.find((s) => s.id === student.id);
+  assert.ok(!studentBefore.termActivation || !studentBefore.termActivation.term2);
+
+  // Simulate the student actually completing checkout on Pesapal's real page.
+  const paymentsBefore = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = paymentsBefore.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  assert.ok(paymentRecord, 'a real payments record must exist with status pending');
+  assert.equal(paymentRecord.status, 'pending');
+  assert.equal(paymentRecord.provider, 'pesapal');
+
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1); // 1 = COMPLETED
+
+  // Pesapal pushes a real IPN call — simulate exactly that HTTP call.
+  const ipn = await request(app).post('/api/payments/pesapal/ipn').send({
+    OrderNotificationType: 'IPNCHANGE',
+    OrderTrackingId: paymentRecord.orderTrackingId,
+    OrderMerchantReference: initiate.body.merchantReference,
+  });
+  assert.equal(ipn.status, 200);
+  assert.equal(ipn.body.status, 200);
+
+  // Confirm the real, end-to-end result: payment marked paid AND the term unlocked.
+  const paymentsAfter = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentAfter = paymentsAfter.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  assert.equal(paymentAfter.status, 'paid');
+
+  const studentsAfter = await request(app).get('/api/students').set('Authorization', `Bearer ${adminToken}`);
+  const studentAfter = studentsAfter.body.find((s) => s.id === student.id);
+  assert.equal(studentAfter.termActivation.term2, true);
+});
+
+test('a FAILED payment (status_code 2) is marked rejected, and the term stays locked', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 2); // 2 = FAILED
+  const ipn = await request(app).get(`/api/payments/pesapal/ipn?OrderTrackingId=${paymentRecord.orderTrackingId}&OrderMerchantReference=${initiate.body.merchantReference}&OrderNotificationType=IPNCHANGE`);
+  assert.equal(ipn.status, 200);
+
+  const after = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(after.body.find((p) => p.id === paymentRecord.id).status, 'rejected');
+
+  const students = await request(app).get('/api/students').set('Authorization', `Bearer ${adminToken}`);
+  const studentAfter = students.body.find((s) => s.id === student.id);
+  assert.ok(!studentAfter.termActivation || !studentAfter.termActivation.term2);
+});
+
+test('STATUS-POLL FALLBACK: even with no IPN at all, the status endpoint itself performs a real live check and unlocks the term', async () => {
+  // This is the scenario Pesapal's own docs explicitly call out: the
+  // callback page loading is what should trigger a live check, since the
+  // IPN is not guaranteed to have arrived yet (e.g. local/sandbox testing
+  // where Pesapal cannot reach a localhost IPN URL at all).
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1); // completed on Pesapal's side, but NO IPN sent
+
+  const statusCheck = await request(app).get('/api/payments/pesapal/status/' + initiate.body.merchantReference).set('Authorization', `Bearer ${student.token}`);
+  assert.equal(statusCheck.status, 200);
+  assert.equal(statusCheck.body.status, 'paid');
+
+  const students = await request(app).get('/api/students').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(students.body.find((s) => s.id === student.id).termActivation.term2, true);
+});
+
+test('a student cannot check another student\'s payment status', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const studentA = await createAndLoginStudent(adminToken);
+  const studentB = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${studentA.token}`).send({ term: 'term2' });
+  const res = await request(app).get('/api/payments/pesapal/status/' + initiate.body.merchantReference).set('Authorization', `Bearer ${studentB.token}`);
+  assert.equal(res.status, 403);
+});
+
+test('re-sending the same IPN twice is idempotent — the term is not double-processed and no error occurs', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1);
+
+  const ipn1 = await request(app).post('/api/payments/pesapal/ipn').send({ OrderTrackingId: paymentRecord.orderTrackingId, OrderMerchantReference: initiate.body.merchantReference });
+  const ipn2 = await request(app).post('/api/payments/pesapal/ipn').send({ OrderTrackingId: paymentRecord.orderTrackingId, OrderMerchantReference: initiate.body.merchantReference });
+  assert.equal(ipn1.status, 200);
+  assert.equal(ipn2.status, 200);
+
+  const after = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(after.body.find((p) => p.id === paymentRecord.id).status, 'paid');
+});
+
+test('a student who is already unlocked for a term cannot initiate a duplicate payment', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  await request(app).patch(`/api/students/${student.id}`).set('Authorization', `Bearer ${adminToken}`).send({ termActivation: { term2: true } });
+
+  const res = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  assert.equal(res.status, 409);
+});
+
+test('the IPN URL is registered with Pesapal only ONCE across multiple payments (persisted, not re-registered every time)', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const studentA = await createAndLoginStudent(adminToken);
+  const studentB = await createAndLoginStudent(adminToken);
+
+  await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${studentA.token}`).send({ term: 'term2' });
+  await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${studentB.token}`).send({ term: 'term2' });
+
+  const registrations = mockServer.getRequestLog().filter((r) => r.path === '/api/URLSetup/RegisterIPN');
+  assert.equal(registrations.length, 1, 'RegisterIPN should only be called once, then reused from settings');
+});
+
+// ── Background reconciliation loop ──
+const { reconcilePendingPayments } = require('../payments/reconcile');
+
+test('REAL RECONCILIATION LOOP: a payment neither IPN nor the student ever confirmed gets caught and applied automatically', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+
+  // Simulate the payment being real, completed, and old enough for the
+  // loop's grace period — but crucially, NO IPN was ever sent and the
+  // student never came back to trigger the status-poll fallback either.
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1);
+  await db.pool.query(`UPDATE payments SET data = jsonb_set(data, '{date}', $1) WHERE id = $2`, [
+    JSON.stringify(new Date(Date.now() - 5 * 60 * 1000).toISOString()), paymentRecord.id,
+  ]);
+
+  const results = await reconcilePendingPayments();
+  assert.ok(results.some((r) => r.merchantReference === initiate.body.merchantReference && r.status === 'paid'));
+
+  const after = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(after.body.find((p) => p.id === paymentRecord.id).status, 'paid');
+  const students = await request(app).get('/api/students').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(students.body.find((s) => s.id === student.id).termActivation.term2, true);
+});
+
+test('the reconciliation loop respects its grace period — a payment only seconds old is NOT checked yet', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1); // completed on Pesapal's side already
+
+  const results = await reconcilePendingPayments(); // payment is brand-new — inside the grace period
+  assert.ok(!results.some((r) => r.merchantReference === initiate.body.merchantReference), 'a brand-new payment should not be touched by the loop yet — the IPN/callback path gets first chance');
+
+  const stillPending = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(stillPending.body.find((p) => p.id === paymentRecord.id).status, 'pending');
+});
+
+test('admin can force an immediate reconciliation pass that bypasses the grace period', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1);
+
+  const res = await request(app).post('/api/payments/pesapal/reconcile-now').set('Authorization', `Bearer ${adminToken}`);
+  assert.equal(res.status, 200);
+  assert.ok(res.body.results.some((r) => r.merchantReference === initiate.body.merchantReference && r.status === 'paid'));
+});
+
+test('a payment abandoned for way too long (over the max age) is left alone by the loop, not endlessly re-checked', async () => {
+  const adminToken = await loginAsAdmin();
+  await setTerm2Price(adminToken, 500);
+  const student = await createAndLoginStudent(adminToken);
+
+  const initiate = await request(app).post('/api/payments/pesapal/initiate').set('Authorization', `Bearer ${student.token}`).send({ term: 'term2' });
+  const payments = await request(app).get('/api/payments').set('Authorization', `Bearer ${adminToken}`);
+  const paymentRecord = payments.body.find((p) => p.merchantReference === initiate.body.merchantReference);
+  mockServer.setOrderStatus(paymentRecord.orderTrackingId, 1);
+
+  await db.pool.query(`UPDATE payments SET data = jsonb_set(data, '{date}', $1) WHERE id = $2`, [
+    JSON.stringify(new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString()), paymentRecord.id, // 3 days old
+  ]);
+
+  const results = await reconcilePendingPayments();
+  assert.ok(!results.some((r) => r.merchantReference === initiate.body.merchantReference));
+});
